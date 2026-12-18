@@ -1,0 +1,15 @@
+{
+  "name": "council-voice-bot",
+  "version": "1.0.0",
+  "description": "Voice time tracker, invite tracker, tribe roster and rotation queue for an ARK Discord",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.3"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
