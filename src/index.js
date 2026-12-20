@@ -13,17 +13,41 @@ const CFG = {
   welcomeChannel: '1581765876007440396',
   tribeLogsChannel: '1581781924001611826',
   tribeVcs: {
-    main: '1581781753817731233',
-    pvp1: '1583404300195987546',
-    pvp2: '1583404449685045268',
+    main: '1581781753817731233',   // slot fillers also wait in this call
   },
   afkMs: (Number(process.env.AFK_MINUTES) || 30) * 60_000,
   slotMs: (Number(process.env.SLOT_MINUTES) || 5) * 60_000,
 };
 const TRIBES = {
-  main: { label: 'Main Tribe', emoji: '🏰' },
-  pvp1: { label: 'PvP Tribe', emoji: '⚔️' },
-  pvp2: { label: '2nd PvP Tribe', emoji: '🗡️' },
+  main: { label: 'Main Tribe', emoji: '🏰', slots: 4 },
+  fill: { label: 'Slot Fillers', emoji: '🔁', slots: 2 },
+};
+
+// Time zones people can pick (Discord allows 25 choices max)
+const ZONES = [
+  ['Eastern (US/Canada)', 'America/New_York'], ['Central (US/Canada)', 'America/Chicago'],
+  ['Mountain (US/Canada)', 'America/Denver'], ['Arizona (no DST)', 'America/Phoenix'],
+  ['Pacific (US/Canada)', 'America/Los_Angeles'], ['Alaska', 'America/Anchorage'],
+  ['Hawaii', 'Pacific/Honolulu'], ['Atlantic Canada', 'America/Halifax'],
+  ['Mexico City', 'America/Mexico_City'], ['Brazil (Sao Paulo)', 'America/Sao_Paulo'],
+  ['Argentina', 'America/Argentina/Buenos_Aires'], ['UK / Ireland', 'Europe/London'],
+  ['Central Europe', 'Europe/Berlin'], ['Eastern Europe', 'Europe/Athens'],
+  ['Moscow / Turkey', 'Europe/Moscow'], ['Dubai', 'Asia/Dubai'], ['India', 'Asia/Kolkata'],
+  ['Thailand / Vietnam', 'Asia/Bangkok'], ['China / Singapore / Philippines', 'Asia/Singapore'],
+  ['Japan / Korea', 'Asia/Tokyo'], ['Sydney / Melbourne', 'Australia/Sydney'],
+  ['Perth', 'Australia/Perth'], ['New Zealand', 'Pacific/Auckland'],
+  ['South Africa', 'Africa/Johannesburg'], ['UTC', 'UTC'],
+];
+
+function localTime(tz) {
+  if (!tz) return null;
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }).format(new Date());
+  } catch { return null; }
+}
+const tzLabel = (id) => {
+  const t = localTime(db.members[id]?.tz);
+  return t ? `🕒 ${t}` : '🕒 *no time zone*';
 };
 const COLOR = 0x5865f2;
 
@@ -100,7 +124,11 @@ const commands = [
   new SlashCommandBuilder().setName('time').setDescription('See when someone joined and how long they have spent in calls')
     .addUserOption((o) => o.setName('user').setDescription('Defaults to you')),
   new SlashCommandBuilder().setName('leaderboard').setDescription('Top 10 members by time spent in calls'),
-  new SlashCommandBuilder().setName('tribes').setDescription('View and set the Main / PvP tribe rosters'),
+  new SlashCommandBuilder().setName('tribes').setDescription('View and set the Main Tribe (4) and Slot Fillers (2)'),
+  new SlashCommandBuilder().setName('timezone').setDescription('Set a time zone (shown on the tribe roster)')
+    .addStringOption((o) => o.setName('zone').setDescription('Time zone').setRequired(true)
+      .addChoices(...ZONES.map(([name, value]) => ({ name, value }))))
+    .addUserOption((o) => o.setName('user').setDescription('Council only: set it for someone else')),
   new SlashCommandBuilder().setName('track').setDescription('Council only: see who invited a member and when')
     .addUserOption((o) => o.setName('user').setDescription('Leave empty to list everyone')),
 ].map((c) => c.toJSON());
@@ -108,19 +136,21 @@ const commands = [
 const COMMAND_LIST = [
   ['/time [user]', 'When you joined the server and your total time in calls'],
   ['/leaderboard', 'Top 10 members by time spent in calls'],
-  ['/tribes', 'View the Main / PvP / 2nd PvP rosters (Council can edit them)'],
+  ['/tribes', 'View the Main Tribe (4) and Slot Fillers (2) with each player\'s local time (Council can edit)'],
+  ['/timezone zone [user]', 'Set your time zone. Council can set it for anyone'],
   ['/track [user]', '**Council only** – who invited a member, and when'],
-  ['#rotation buttons', 'Sign up for a Main or PvP tribe slot (first come, first served)'],
+  ['#rotation buttons', 'Sign up for the Main Tribe or as a Slot Filler (first come, first served)'],
 ];
 
 // ───────────────────────── Tribes ─────────────────────────
 function tribesPayload() {
-  const embed = new EmbedBuilder().setColor(COLOR).setTitle('🦖 Tribe Rosters')
+  const embed = new EmbedBuilder().setColor(COLOR).setTitle('🦖 Tribe Roster')
     .setDescription('Council can use the buttons below to pick members. `?` means an open slot.');
   for (const [key, meta] of Object.entries(TRIBES)) {
     const ids = db.tribes[key] || [];
-    const lines = Array.from({ length: 6 }, (_, i) => `**${i + 1}.** ${ids[i] ? `<@${ids[i]}>` : '`?`'}`);
-    embed.addFields({ name: `${meta.emoji} ${meta.label}`, value: lines.join('\n'), inline: true });
+    const lines = Array.from({ length: meta.slots }, (_, i) =>
+      `**${i + 1}.** ${ids[i] ? `<@${ids[i]}>\n　${tzLabel(ids[i])}` : '`?`'}`);
+    embed.addFields({ name: `${meta.emoji} ${meta.label} (${ids.length}/${meta.slots})`, value: lines.join('\n'), inline: true });
   }
   const row = new ActionRowBuilder().addComponents(
     ...Object.entries(TRIBES).map(([key, meta]) =>
@@ -144,7 +174,7 @@ function rotationPayload() {
   const section = (type) => {
     const list = db.queue.filter((q) => q.type === type).sort((a, b) => a.at - b.at);
     return list.length
-      ? list.map((q, i) => `**${i + 1}.** <@${q.id}> – ${ts(q.at, 'R')}`).join('\n')
+      ? list.map((q, i) => `**${i + 1}.** <@${q.id}> – ${ts(q.at, 'R')} · ${tzLabel(q.id)}`).join('\n')
       : '*Nobody yet*';
   };
   const embed = new EmbedBuilder().setColor(COLOR).setTitle('🔄 Tribe Rotation Queue')
@@ -153,11 +183,11 @@ function rotationPayload() {
       `You must be in a tribe voice call – if you are not (or you get moved to AFK) for **${Math.round(CFG.slotMs / 60_000)} minutes**, you lose your spot.`)
     .addFields(
       { name: '🏰 Main Tribe', value: section('main') },
-      { name: '⚔️ PvP Tribe', value: section('pvp') },
+      { name: '🔁 Slot Fillers', value: section('fill') },
     );
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('rot:main').setLabel('Main Tribe').setEmoji('🏰').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId('rot:pvp').setLabel('PvP Tribe').setEmoji('⚔️').setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId('rot:fill').setLabel('Slot Filler').setEmoji('🔁').setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId('rot:leave').setLabel('Leave queue').setStyle(ButtonStyle.Secondary),
   );
   return { embeds: [embed], components: [row] };
@@ -177,7 +207,7 @@ async function setupChannels(guild) {
   });
 
   const rotation = await ensureChannel(guild, 'rotation', {
-    name: 'rotation', type: ChannelType.GuildText, topic: 'Sign up for a Main or PvP tribe slot.',
+    name: 'rotation', type: ChannelType.GuildText, topic: 'Sign up for the Main Tribe or as a Slot Filler.',
     permissionOverwrites: readOnly(guild),
   });
   await refreshRotation(guild);
@@ -332,6 +362,7 @@ async function onCommand(i) {
       .addFields(
         { name: 'Joined the server', value: rec ? ts(rec.joinedAt, 'F') : '*Unknown*', inline: true },
         { name: 'Time in calls', value: rec ? fmtDuration(rec.callMs) : '0m', inline: true },
+        { name: 'Local time', value: rec?.tz ? localTime(rec.tz) : '*not set – use /timezone*', inline: true },
       );
     return i.reply({ embeds: [embed] });
   }
@@ -343,6 +374,20 @@ async function onCommand(i) {
     const embed = new EmbedBuilder().setColor(COLOR).setTitle('🏆 Call Time Leaderboard')
       .setDescription(lines.join('\n') || '*No call time recorded yet*');
     return i.reply({ embeds: [embed] });
+  }
+
+  if (i.commandName === 'timezone') {
+    const target = i.options.getUser('user') || i.user;
+    if (target.id !== i.user.id && !isCouncil(i.member)) {
+      return i.reply({ content: 'Only the Council can set time zones for other people.', flags: 64 });
+    }
+    const tz = i.options.getString('zone');
+    const m = await i.guild.members.fetch(target.id).catch(() => null);
+    if (!m) return i.reply({ content: 'That person is not in the server.', flags: 64 });
+    getRec(m).tz = tz;
+    save();
+    await i.reply({ content: `🕒 Set ${target} to **${ZONES.find(([, v]) => v === tz)?.[0] || tz}** (it's ${localTime(tz)} for them).`, flags: 64 });
+    return refreshTribesMessage();
   }
 
   if (i.commandName === 'tribes') {
@@ -385,7 +430,7 @@ async function onButton(i) {
     if (!isCouncil(i.member)) return i.reply({ content: 'Only the Council can edit tribes.', flags: 64 });
     const key = i.customId.split(':')[1];
     const menu = new UserSelectMenuBuilder().setCustomId(`tribe_set:${key}`)
-      .setPlaceholder(`Pick up to 6 members for ${TRIBES[key].label}`).setMinValues(0).setMaxValues(6);
+      .setPlaceholder(`Pick up to ${TRIBES[key].slots} members for ${TRIBES[key].label}`).setMinValues(0).setMaxValues(TRIBES[key].slots);
     if (db.tribes[key]?.length) menu.setDefaultUsers(db.tribes[key]);
     return i.reply({ content: `Choose the members for **${TRIBES[key].label}**:`, components: [new ActionRowBuilder().addComponents(menu)], flags: 64 });
   }
@@ -400,7 +445,7 @@ async function onButton(i) {
       if (existing) existing.type = action;   // keep original position
       else db.queue.push({ id: i.user.id, type: action, at: Date.now(), lastSeen: Date.now() });
       const mins = Math.round(CFG.slotMs / 60_000);
-      await i.reply({ content: `You're in the **${action === 'main' ? 'Main' : 'PvP'}** queue. Join a tribe call within ${mins} minutes or you'll lose your spot.`, flags: 64 });
+      await i.reply({ content: `You're in the **${action === 'main' ? 'Main Tribe' : 'Slot Filler'}** queue. Join a tribe call within ${mins} minutes or you'll lose your spot.`, flags: 64 });
     }
     save();
     return refreshRotation(i.guild);
@@ -437,9 +482,18 @@ client.once(Events.ClientReady, async () => {
   });
   save();
 
+  // migrate data from the old 6-man / PvP version
+  db.tribes = { main: (db.tribes.main || []).slice(0, TRIBES.main.slots), fill: db.tribes.fill || [] };
+  db.queue.forEach((q) => { if (q.type === 'pvp') q.type = 'fill'; });
+  save();
+
   await setupChannels(guild);
   await cacheInvites(guild);
-  setInterval(() => tick(guild).catch(console.error), 60_000);
+  let n = 0;
+  setInterval(() => {
+    tick(guild).catch(console.error);
+    if (++n % 5 === 0) refreshTribesMessage().catch(() => {});   // keep local times fresh
+  }, 60_000);
   console.log('Bot ready.');
 });
 
