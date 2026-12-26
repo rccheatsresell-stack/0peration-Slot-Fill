@@ -8,7 +8,7 @@ const FILE = path.join(DIR, 'db.json');
 
 const db = {
   members: {},                                  // id -> { name, joinedAt, inviter, callMs, left }
-  tribes: { main: [], pvp1: [], pvp2: [] },     // tribe -> [userId]
+  tribes: { main: [], fill: [], pvp: [] },       // tribe -> [userId]
   queue: [],                                    // [{ id, type: 'main'|'pvp', at, lastSeen }]
   channels: {},                                 // key -> channelId (channels the bot created)
   messages: {},                                 // key -> messageId (or {c, m})
