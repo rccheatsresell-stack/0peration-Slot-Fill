@@ -79,7 +79,8 @@ const client = new Client({
 // ───────────────────────── Helpers ─────────────────────────
 const inviteCache = new Map();   // code -> { uses, inviterId, inviterTag }
 const activePings = new Map();    // council member id -> interval timer for their /ping reminder
-const PING_INTERVAL_MS = 10 * 60 * 1000;
+const PING_INTERVAL_MS = 60 * 1000;   // one real @ per minute
+const PING_MAX = 5;                   // stops after this many pings, or as soon as they join a voice channel
 const idleSince = new Map();     // userId -> timestamp they became muted/deafened
 
 const isCouncil = (member) => member?.roles?.cache?.has(CFG.councilRole);
@@ -185,7 +186,7 @@ const commands = [
     .addStringOption((o) => o.setName('image').setDescription('Optional image URL (https://...)')),
   new SlashCommandBuilder()
     .setName('ping')
-    .setDescription('Start recurring reminders for a member')
+    .setDescription('@ a member every minute until they join a voice channel (max 5)')
     .addUserOption((option) => option.setName('user').setDescription('Member to remind').setRequired(true)),
   new SlashCommandBuilder()
     .setName('stop')
@@ -207,8 +208,8 @@ const COMMAND_LIST = [
   ['/explain', 'How voice time works and how to get the HoF role'],
   ['/hof', 'Hall of Fame standings (who is leading, who is disqualified)'],
   ['/message title text [everyone] [channel]', '**Council only** – post a styled announcement box'],
-  ['/ping user', '**Council only** – start a reminder for a member every 10 minutes'],
-  ['/stop', 'Stop your active reminder'],
+  ['/ping user', '**Council only** – @ a member every minute until they join a voice channel (max 5)'],
+  ['/stop', 'Stop your active /ping'],
   ['/track [user]', '**Council only** – who invited a member, and when'],
   ['#rotation buttons', 'Sign up for the Main Tribe or as a Slot Filler (first come, first served)'],
 ];
@@ -590,26 +591,39 @@ async function onCommand(i) {
       return i.reply({ content: 'You already have an active reminder. Use /stop first.', flags: 64 });
     }
 
+    const inVoice = () => !!i.guild.voiceStates.cache.get(target.id)?.channelId;
+    if (inVoice()) {
+      return i.reply({ content: `${target.username} is already in a voice channel.`, flags: 64 });
+    }
+
     const pingChannel = (db.channels.ping && i.guild.channels.cache.get(db.channels.ping)) || i.channel;
+    let sent = 0;
+
+    const stopPing = () => {
+      clearInterval(timer);
+      activePings.delete(i.user.id);
+    };
 
     const timer = setInterval(async () => {
+      if (inVoice() || sent >= PING_MAX) return stopPing();
+      sent++;
       try {
         await pingChannel.send({
-          content: `Reminder for ${target.username}: You are wanted in the call!`,
-          allowedMentions: { parse: [] },
+          content: `<@${target.id}> You are wanted in the call! (${sent}/${PING_MAX})`,
+          allowedMentions: { users: [target.id] },
         });
       } catch (error) {
         console.error('Reminder failed:', error);
-        clearInterval(timer);
-        activePings.delete(i.user.id);
+        return stopPing();
       }
+      if (sent >= PING_MAX) stopPing();
     }, PING_INTERVAL_MS);
 
     activePings.set(i.user.id, timer);
 
     return i.reply({
-      content: `Recurring reminders started for ${target}. Use /stop to end them.`,
-      allowedMentions: { users: [target.id] },
+      content: `Pinging ${target.username} every minute until they join a voice channel (max ${PING_MAX}). Use /stop to end it.`,
+      flags: 64,
     });
   }
 
