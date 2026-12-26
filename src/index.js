@@ -17,11 +17,15 @@ const CFG = {
   },
   afkMs: (Number(process.env.AFK_MINUTES) || 30) * 60_000,
   slotMs: (Number(process.env.SLOT_MINUTES) || 5) * 60_000,
+  hofRoleName: process.env.HOF_ROLE_NAME || 'HoF',
+  hofWinners: Number(process.env.HOF_WINNERS) || 3,
 };
 const TRIBES = {
-  main: { label: 'Main Tribe', emoji: '🏰', slots: 4 },
+  main: { label: 'Main Tribe', emoji: '🏰', slots: 6 },
   fill: { label: 'Slot Fillers', emoji: '🔁', slots: 2 },
+  pvp: { label: 'PVP Players', emoji: '⚔️', slots: 6 },
 };
+const REGIONS = ['EU', 'NA'];
 
 // Time zones people can pick (Discord allows 25 choices max)
 const ZONES = [
@@ -49,6 +53,11 @@ const tzLabel = (id) => {
   const t = localTime(db.members[id]?.tz);
   return t ? `🕒 ${t}` : '🕒 *no time zone*';
 };
+const regionLabel = (id) => {
+  const r = db.members[id]?.region;
+  return r ? `🌍 **${r}**` : '🌍 *no region*';
+};
+const playerLine = (id) => `<@${id}>\n　${regionLabel(id)} · ${tzLabel(id)}`;
 const COLOR = 0x5865f2;
 
 if (!CFG.token) {
@@ -69,6 +78,8 @@ const client = new Client({
 
 // ───────────────────────── Helpers ─────────────────────────
 const inviteCache = new Map();   // code -> { uses, inviterId, inviterTag }
+const pingCooldown = new Map();   // userId -> last time they were pinged via /ping
+const PING_COOLDOWN_MS = 10 * 60_000;
 const idleSince = new Map();     // userId -> timestamp they became muted/deafened
 
 const isCouncil = (member) => member?.roles?.cache?.has(CFG.councilRole);
@@ -124,7 +135,28 @@ const commands = [
   new SlashCommandBuilder().setName('time').setDescription('See when someone joined and how long they have spent in calls')
     .addUserOption((o) => o.setName('user').setDescription('Defaults to you')),
   new SlashCommandBuilder().setName('leaderboard').setDescription('Top 10 members by time spent in calls'),
-  new SlashCommandBuilder().setName('tribes').setDescription('View and set the Main Tribe (4) and Slot Fillers (2)'),
+  new SlashCommandBuilder().setName('tribes').setDescription('View the Main Tribe (6), Slot Fillers (2), PVP Players and HoF Tickets'),
+  new SlashCommandBuilder().setName('region').setDescription('Set EU or NA (shown on the tribe roster)')
+    .addStringOption((o) => o.setName('region').setDescription('Your region').setRequired(true)
+      .addChoices(...REGIONS.map((r) => ({ name: r, value: r }))))
+    .addUserOption((o) => o.setName('user').setDescription('Council only: set it for someone else')),
+  new SlashCommandBuilder().setName('explain').setDescription('How voice time works and how to get the HoF role'),
+  new SlashCommandBuilder().setName('hof').setDescription('Hall of Fame standings')
+    .addUserOption((o) => o.setName('forgive').setDescription('Council only: clear a member\'s AFK disqualification')),
+  new SlashCommandBuilder().setName('message').setDescription('Council only: post a styled announcement box')
+    .addStringOption((o) => o.setName('title').setDescription('Title of the box').setRequired(true).setMaxLength(256))
+    .addStringOption((o) => o.setName('text').setDescription('Message (type \\n for a new line)').setRequired(true).setMaxLength(3500))
+    .addBooleanOption((o) => o.setName('everyone').setDescription('Also ping @everyone'))
+    .addChannelOption((o) => o.setName('channel').setDescription('Where to post (default: here)')
+      .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+    .addStringOption((o) => o.setName('color').setDescription('Box colour').addChoices(
+      { name: 'Blue', value: '5865f2' }, { name: 'Green', value: '57f287' }, { name: 'Red', value: 'ed4245' },
+      { name: 'Gold', value: 'f1c40f' }, { name: 'Purple', value: '9b59b6' }))
+    .addStringOption((o) => o.setName('image').setDescription('Optional image URL (https://...)')),
+  new SlashCommandBuilder().setName('ping').setDescription('Council only: ping one member (max 3 times, with a cooldown)')
+    .addUserOption((o) => o.setName('user').setDescription('Who to ping').setRequired(true))
+    .addStringOption((o) => o.setName('message').setDescription('What to say').setMaxLength(300))
+    .addIntegerOption((o) => o.setName('times').setDescription('1-3 (default 1)').setMinValue(1).setMaxValue(3)),
   new SlashCommandBuilder().setName('timezone').setDescription('Set a time zone (shown on the tribe roster)')
     .addStringOption((o) => o.setName('zone').setDescription('Time zone').setRequired(true)
       .addChoices(...ZONES.map(([name, value]) => ({ name, value }))))
@@ -136,22 +168,76 @@ const commands = [
 const COMMAND_LIST = [
   ['/time [user]', 'When you joined the server and your total time in calls'],
   ['/leaderboard', 'Top 10 members by time spent in calls'],
-  ['/tribes', 'View the Main Tribe (4) and Slot Fillers (2) with each player\'s local time (Council can edit)'],
+  ['/tribes', 'View the Main Tribe (6), Slot Fillers (2), PVP Players and HoF Tickets (Council can edit)'],
+  ['/region EU|NA [user]', 'Set your region. Council can set it for anyone'],
   ['/timezone zone [user]', 'Set your time zone. Council can set it for anyone'],
+  ['/explain', 'How voice time works and how to get the HoF role'],
+  ['/hof', 'Hall of Fame standings (who is leading, who is disqualified)'],
+  ['/message title text [everyone] [channel]', '**Council only** – post a styled announcement box'],
+  ['/ping user [message] [times]', '**Council only** – ping one member (max 3, 10 min cooldown per person)'],
   ['/track [user]', '**Council only** – who invited a member, and when'],
   ['#rotation buttons', 'Sign up for the Main Tribe or as a Slot Filler (first come, first served)'],
 ];
 
+// ───────────────────────── Hall of Fame ─────────────────────────
+// Ranked by total call time. Any time spent in the AFK channel (including being moved there) disqualifies.
+function hofStandings() {
+  const all = Object.entries(db.members).filter(([, r]) => !r.left && r.callMs > 0);
+  const eligible = all.filter(([, r]) => !(r.afkMs > 0)).sort((a, b) => b[1].callMs - a[1].callMs);
+  const dq = all.filter(([, r]) => r.afkMs > 0).sort((a, b) => b[1].callMs - a[1].callMs);
+  return { eligible, dq };
+}
+
+async function updateHof(guild) {
+  let role = db.channels.hofRole && guild.roles.cache.get(db.channels.hofRole);
+  if (!role) {
+    role = guild.roles.cache.find((r) => r.name === CFG.hofRoleName)
+      || await guild.roles.create({ name: CFG.hofRoleName, color: 0xf1c40f, hoist: true, reason: 'Hall of Fame role' });
+    db.channels.hofRole = role.id;
+    save();
+  }
+  const winners = new Set(hofStandings().eligible.slice(0, CFG.hofWinners).map(([id]) => id));
+  for (const m of role.members.values()) {
+    if (!winners.has(m.id)) await m.roles.remove(role, 'No longer top of the HoF').catch(() => {});
+  }
+  for (const id of winners) {
+    const m = guild.members.cache.get(id);
+    if (m && !m.roles.cache.has(role.id)) await m.roles.add(role, 'Top call time').catch((e) => console.warn('HoF role add failed:', e.message));
+  }
+}
+
+function hofTicketsField() {
+  const { eligible, dq } = hofStandings();
+  const lines = eligible.slice(0, CFG.hofWinners).map(([id, r], n) => `${['🥇', '🥈', '🥉'][n] || `**${n + 1}.**`} <@${id}> – ${fmtDuration(r.callMs)}`);
+  while (lines.length < CFG.hofWinners) lines.push('`?`');
+  if (dq.length) lines.push(`\n❌ ${dq.length} disqualified for AFK`);
+  return { name: `🎟️ HoF Tickets (top ${CFG.hofWinners})`, value: lines.join('\n'), inline: true };
+}
+
+function explainEmbed() {
+  const afkMin = Math.round(CFG.afkMs / 60_000);
+  return new EmbedBuilder().setColor(0xf1c40f).setTitle('⏱️ How Voice Time & the HoF Role Work')
+    .setDescription(
+      '**How time is counted**\n' +
+      'Every minute you are in a voice channel adds one minute to your total. It is automatic – check yours with `/time` and the top 10 with `/leaderboard`.\n\n' +
+      '**How to get the HoF role 🏆**\n' +
+      `The **${CFG.hofWinners} members with the most voice time** get the **${CFG.hofRoleName}** role and the HoF rewards. The role updates automatically every hour and whenever someone runs \`/hof\`.\n\n` +
+      '**⚠️ Do not go AFK**\n' +
+      `If you sit muted/deafened for **${afkMin} minutes** you get moved to the AFK channel – and **any AFK time disqualifies you from the HoF rewards.** Stay active in the call to stay in the race.`)
+    .setFooter({ text: 'Council can clear a disqualification with /hof forgive.' });
+}
+
 // ───────────────────────── Tribes ─────────────────────────
 function tribesPayload() {
   const embed = new EmbedBuilder().setColor(COLOR).setTitle('🦖 Tribe Roster')
-    .setDescription('Council can use the buttons below to pick members. `?` means an open slot.');
+    .setDescription('Council can use the buttons below to pick members. `?` means an open slot. Set yours with `/region` and `/timezone`.');
   for (const [key, meta] of Object.entries(TRIBES)) {
     const ids = db.tribes[key] || [];
     const lines = Array.from({ length: meta.slots }, (_, i) =>
-      `**${i + 1}.** ${ids[i] ? `<@${ids[i]}>\n　${tzLabel(ids[i])}` : '`?`'}`);
+      `**${i + 1}.** ${ids[i] ? playerLine(ids[i]) : '`?`'}`);
     embed.addFields({ name: `${meta.emoji} ${meta.label} (${ids.length}/${meta.slots})`, value: lines.join('\n'), inline: true });
   }
+  embed.addFields(hofTicketsField());
   const row = new ActionRowBuilder().addComponents(
     ...Object.entries(TRIBES).map(([key, meta]) =>
       new ButtonBuilder().setCustomId(`tribe_edit:${key}`).setLabel(`Edit ${meta.label}`).setStyle(ButtonStyle.Secondary)),
@@ -220,6 +306,12 @@ async function setupChannels(guild) {
     .setDescription(COMMAND_LIST.map(([c, d]) => `**${c}**\n${d}`).join('\n\n'))
     .setFooter({ text: 'Voice time is tracked automatically – no setup needed.' });
   await upsert(cmds, 'commandList', { embeds: [embed] });
+
+  const explain = await ensureChannel(guild, 'explain', {
+    name: 'how-it-works', type: ChannelType.GuildText, topic: 'How voice time works and how to get the HoF role.',
+    permissionOverwrites: readOnly(guild),
+  });
+  await upsert(explain, 'explainMsg', { embeds: [explainEmbed()] });
 
   await ensureChannel(guild, 'cleanLogs', {
     name: 'tribe-logs-clean', type: ChannelType.GuildText, topic: 'Colour-coded, cleaned-up copy of the raw tribe logs.',
@@ -298,7 +390,9 @@ async function tick(guild) {
   const inTribeVc = new Set();
   for (const vs of guild.voiceStates.cache.values()) {
     if (!vs.channelId || vs.member?.user.bot) continue;
-    getRec(vs.member).callMs += 60_000;
+    const rec = getRec(vs.member);
+    rec.callMs += 60_000;
+    if (afkId && vs.channelId === afkId) rec.afkMs = (rec.afkMs || 0) + 60_000;   // AFK time disqualifies from HoF
     if (tribeVcIds.has(vs.channelId)) inTribeVc.add(vs.id);
 
     if (afkId && vs.channelId !== afkId) {
@@ -388,6 +482,82 @@ async function onCommand(i) {
     save();
     await i.reply({ content: `🕒 Set ${target} to **${ZONES.find(([, v]) => v === tz)?.[0] || tz}** (it's ${localTime(tz)} for them).`, flags: 64 });
     return refreshTribesMessage();
+  }
+
+  if (i.commandName === 'region') {
+    const target = i.options.getUser('user') || i.user;
+    if (target.id !== i.user.id && !isCouncil(i.member)) {
+      return i.reply({ content: 'Only the Council can set regions for other people.', flags: 64 });
+    }
+    const m = await i.guild.members.fetch(target.id).catch(() => null);
+    if (!m) return i.reply({ content: 'That person is not in the server.', flags: 64 });
+    const region = i.options.getString('region');
+    getRec(m).region = region;
+    save();
+    await i.reply({ content: `🌍 Set ${target} to **${region}**.`, flags: 64 });
+    return refreshTribesMessage();
+  }
+
+  if (i.commandName === 'explain') return i.reply({ embeds: [explainEmbed()] });
+
+  if (i.commandName === 'hof') {
+    const forgive = i.options.getUser('forgive');
+    if (forgive) {
+      if (!isCouncil(i.member)) return i.reply({ content: 'Only the Council can do that.', flags: 64 });
+      if (db.members[forgive.id]) { db.members[forgive.id].afkMs = 0; save(); }
+    }
+    await i.deferReply();
+    await updateHof(i.guild).catch((e) => console.warn('HoF update failed:', e.message));
+    const { eligible, dq } = hofStandings();
+    const medals = ['🥇', '🥈', '🥉'];
+    const top = eligible.slice(0, 10).map(([id, r], n) => `${medals[n] || `**${n + 1}.**`} <@${id}> – ${fmtDuration(r.callMs)}${n < CFG.hofWinners ? ' 🏆' : ''}`);
+    const out = dq.slice(0, 10).map(([id, r]) => `❌ <@${id}> – ${fmtDuration(r.callMs)} (AFK ${fmtDuration(r.afkMs)})`);
+    const embed = new EmbedBuilder().setColor(0xf1c40f).setTitle('🏆 Hall of Fame')
+      .setDescription(`Top **${CFG.hofWinners}** with the most voice time get the **${CFG.hofRoleName}** role. AFK time = disqualified.`)
+      .addFields(
+        { name: 'Standings', value: top.join('\n') || '*Nobody yet*' },
+        { name: 'Disqualified (AFK)', value: out.join('\n') || '*Nobody 🎉*' },
+      );
+    return i.editReply({ embeds: [embed] });
+  }
+
+  if (i.commandName === 'message') {
+    if (!isCouncil(i.member)) return i.reply({ content: 'Only the Council can use this.', flags: 64 });
+    const everyone = i.options.getBoolean('everyone') || false;
+    const channel = i.options.getChannel('channel') || i.channel;
+    const image = i.options.getString('image');
+    const embed = new EmbedBuilder()
+      .setColor(parseInt(i.options.getString('color') || '5865f2', 16))
+      .setTitle(i.options.getString('title'))
+      .setDescription(i.options.getString('text').replace(/\\n/g, '\n'))
+      .setFooter({ text: `Posted by ${i.user.username}`, iconURL: i.user.displayAvatarURL() })
+      .setTimestamp();
+    if (image && /^https:\/\//i.test(image)) embed.setImage(image);
+    await channel.send({
+      content: everyone ? '@everyone' : undefined,
+      embeds: [embed],
+      allowedMentions: { parse: everyone ? ['everyone'] : [] },
+    });
+    return i.reply({ content: `✅ Posted in ${channel}.`, flags: 64 });
+  }
+
+  if (i.commandName === 'ping') {
+    if (!isCouncil(i.member)) return i.reply({ content: 'Only the Council can use this.', flags: 64 });
+    const target = i.options.getUser('user');
+    if (target.bot) return i.reply({ content: 'You can\'t ping a bot.', flags: 64 });
+    const last = pingCooldown.get(target.id) || 0;
+    if (Date.now() - last < PING_COOLDOWN_MS) {
+      return i.reply({ content: `${target.username} was pinged recently – try again in ${Math.ceil((PING_COOLDOWN_MS - (Date.now() - last)) / 60_000)} min.`, flags: 64 });
+    }
+    pingCooldown.set(target.id, Date.now());
+    const times = Math.min(3, Math.max(1, i.options.getInteger('times') || 1));
+    const text = i.options.getString('message') || 'You are wanted in the call!';
+    await i.reply({ content: `📣 Pinging ${target.username} ${times}×.`, flags: 64 });
+    for (let n = 0; n < times; n++) {
+      if (n) await new Promise((r) => setTimeout(r, 10_000));
+      await i.channel.send({ content: `<@${target.id}> ${text}`, allowedMentions: { users: [target.id] } }).catch(() => {});
+    }
+    return;
   }
 
   if (i.commandName === 'tribes') {
@@ -483,16 +653,22 @@ client.once(Events.ClientReady, async () => {
   save();
 
   // migrate data from the old 6-man / PvP version
-  db.tribes = { main: (db.tribes.main || []).slice(0, TRIBES.main.slots), fill: db.tribes.fill || [] };
+  db.tribes = {
+    main: (db.tribes.main || []).slice(0, TRIBES.main.slots),
+    fill: (db.tribes.fill || []).slice(0, TRIBES.fill.slots),
+    pvp: (db.tribes.pvp || []).slice(0, TRIBES.pvp.slots),
+  };
   db.queue.forEach((q) => { if (q.type === 'pvp') q.type = 'fill'; });
   save();
 
   await setupChannels(guild);
+  await updateHof(guild).catch((e) => console.warn('HoF update failed:', e.message));
   await cacheInvites(guild);
   let n = 0;
   setInterval(() => {
     tick(guild).catch(console.error);
     if (++n % 5 === 0) refreshTribesMessage().catch(() => {});   // keep local times fresh
+    if (n % 60 === 0) updateHof(guild).catch((e) => console.warn('HoF update failed:', e.message));
   }, 60_000);
   console.log('Bot ready.');
 });
