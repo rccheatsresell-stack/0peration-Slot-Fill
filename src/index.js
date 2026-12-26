@@ -78,8 +78,8 @@ const client = new Client({
 
 // ───────────────────────── Helpers ─────────────────────────
 const inviteCache = new Map();   // code -> { uses, inviterId, inviterTag }
-const pingCooldown = new Map();   // userId -> last time they were pinged via /ping
-const PING_COOLDOWN_MS = 10 * 60_000;
+const activePings = new Map();    // council member id -> interval timer for their /ping reminder
+const PING_INTERVAL_MS = 10 * 60 * 1000;
 const idleSince = new Map();     // userId -> timestamp they became muted/deafened
 
 const isCouncil = (member) => member?.roles?.cache?.has(CFG.councilRole);
@@ -101,13 +101,43 @@ function getRec(member) {
   return rec;
 }
 
-async function ensureChannel(guild, key, options) {
-  let ch = db.channels[key] && guild.channels.cache.get(db.channels[key]);
-  if (!ch) {
-    ch = await guild.channels.create(options);
-    db.channels[key] = ch.id;
-    save();
+// ── Reuse channels that already exist (matched by name, emojis/symbols ignored) ──
+const normName = (name) => name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const CHANNEL_MATCH = {
+  afk:       { voice: true, names: ['afk'] },
+  rotation:  { names: ['cycle list q', 'cycle list', 'cycle q', 'rotation'] },
+  commands:  { names: ['bot commands'] },
+  explain:   { names: ['how it works', 'explain'] },
+  cleanLogs: { names: ['tribe logs clean'] },
+  ping:      { names: ['ping'] },
+  roster:    { names: ['tribe list'] },
+};
+
+function findExisting(guild, key) {
+  const spec = CHANNEL_MATCH[key];
+  if (!spec) return null;
+  let best = null;
+  let bestScore = 0;
+  for (const ch of guild.channels.cache.values()) {
+    const isVoice = ch.type === ChannelType.GuildVoice;
+    const isText = ch.type === ChannelType.GuildText || ch.type === ChannelType.GuildAnnouncement;
+    if (spec.voice ? !isVoice : !isText) continue;
+    const n = normName(ch.name);
+    let score = 0;
+    if (spec.names.includes(n)) score = 3;
+    else if (!/^mute\b/.test(n) && spec.names.some((a) => ` ${n} `.includes(` ${a} `))) score = 1;
+    if (!score) continue;
+    if (/[^\x00-\x7F]/.test(ch.name)) score += 0.5;   // emoji-styled names are the real, hand-made ones
+    if (score > bestScore) { best = ch; bestScore = score; }
   }
+  return best;
+}
+
+// Order: existing channel by name -> channel we remembered -> create a new one (last resort)
+async function ensureChannel(guild, key, options) {
+  let ch = findExisting(guild, key) || (db.channels[key] && guild.channels.cache.get(db.channels[key]));
+  if (!ch) ch = await guild.channels.create(options);
+  if (db.channels[key] !== ch.id) { db.channels[key] = ch.id; save(); }
   return ch;
 }
 
@@ -153,10 +183,13 @@ const commands = [
       { name: 'Blue', value: '5865f2' }, { name: 'Green', value: '57f287' }, { name: 'Red', value: 'ed4245' },
       { name: 'Gold', value: 'f1c40f' }, { name: 'Purple', value: '9b59b6' }))
     .addStringOption((o) => o.setName('image').setDescription('Optional image URL (https://...)')),
-  new SlashCommandBuilder().setName('ping').setDescription('Council only: ping one member (max 3 times, with a cooldown)')
-    .addUserOption((o) => o.setName('user').setDescription('Who to ping').setRequired(true))
-    .addStringOption((o) => o.setName('message').setDescription('What to say').setMaxLength(300))
-    .addIntegerOption((o) => o.setName('times').setDescription('1-3 (default 1)').setMinValue(1).setMaxValue(3)),
+  new SlashCommandBuilder()
+    .setName('ping')
+    .setDescription('Start recurring reminders for a member')
+    .addUserOption((option) => option.setName('user').setDescription('Member to remind').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('stop')
+    .setDescription('Stop your active reminder'),
   new SlashCommandBuilder().setName('timezone').setDescription('Set a time zone (shown on the tribe roster)')
     .addStringOption((o) => o.setName('zone').setDescription('Time zone').setRequired(true)
       .addChoices(...ZONES.map(([name, value]) => ({ name, value }))))
@@ -174,7 +207,8 @@ const COMMAND_LIST = [
   ['/explain', 'How voice time works and how to get the HoF role'],
   ['/hof', 'Hall of Fame standings (who is leading, who is disqualified)'],
   ['/message title text [everyone] [channel]', '**Council only** – post a styled announcement box'],
-  ['/ping user [message] [times]', '**Council only** – ping one member (max 3, 10 min cooldown per person)'],
+  ['/ping user', '**Council only** – start a reminder for a member every 10 minutes'],
+  ['/stop', 'Stop your active reminder'],
   ['/track [user]', '**Council only** – who invited a member, and when'],
   ['#rotation buttons', 'Sign up for the Main Tribe or as a Slot Filler (first come, first served)'],
 ];
@@ -542,22 +576,54 @@ async function onCommand(i) {
   }
 
   if (i.commandName === 'ping') {
-    if (!isCouncil(i.member)) return i.reply({ content: 'Only the Council can use this.', flags: 64 });
+    if (!isCouncil(i.member)) {
+      return i.reply({ content: 'Only the Council can use this.', flags: 64 });
+    }
+
     const target = i.options.getUser('user');
-    if (target.bot) return i.reply({ content: 'You can\'t ping a bot.', flags: 64 });
-    const last = pingCooldown.get(target.id) || 0;
-    if (Date.now() - last < PING_COOLDOWN_MS) {
-      return i.reply({ content: `${target.username} was pinged recently – try again in ${Math.ceil((PING_COOLDOWN_MS - (Date.now() - last)) / 60_000)} min.`, flags: 64 });
+
+    if (target.bot) {
+      return i.reply({ content: "You can't select a bot.", flags: 64 });
     }
-    pingCooldown.set(target.id, Date.now());
-    const times = Math.min(3, Math.max(1, i.options.getInteger('times') || 1));
-    const text = i.options.getString('message') || 'You are wanted in the call!';
-    await i.reply({ content: `📣 Pinging ${target.username} ${times}×.`, flags: 64 });
-    for (let n = 0; n < times; n++) {
-      if (n) await new Promise((r) => setTimeout(r, 10_000));
-      await i.channel.send({ content: `<@${target.id}> ${text}`, allowedMentions: { users: [target.id] } }).catch(() => {});
+
+    if (activePings.has(i.user.id)) {
+      return i.reply({ content: 'You already have an active reminder. Use /stop first.', flags: 64 });
     }
-    return;
+
+    const pingChannel = (db.channels.ping && i.guild.channels.cache.get(db.channels.ping)) || i.channel;
+
+    const timer = setInterval(async () => {
+      try {
+        await pingChannel.send({
+          content: `Reminder for ${target.username}: You are wanted in the call!`,
+          allowedMentions: { parse: [] },
+        });
+      } catch (error) {
+        console.error('Reminder failed:', error);
+        clearInterval(timer);
+        activePings.delete(i.user.id);
+      }
+    }, PING_INTERVAL_MS);
+
+    activePings.set(i.user.id, timer);
+
+    return i.reply({
+      content: `Recurring reminders started for ${target}. Use /stop to end them.`,
+      allowedMentions: { users: [target.id] },
+    });
+  }
+
+  if (i.commandName === 'stop') {
+    const timer = activePings.get(i.user.id);
+
+    if (!timer) {
+      return i.reply({ content: 'You do not have an active reminder.', flags: 64 });
+    }
+
+    clearInterval(timer);
+    activePings.delete(i.user.id);
+
+    return i.reply({ content: 'Your reminder has been stopped.', flags: 64 });
   }
 
   if (i.commandName === 'tribes') {
@@ -662,6 +728,18 @@ client.once(Events.ClientReady, async () => {
   save();
 
   await setupChannels(guild);
+
+  const pingCh = findExisting(guild, 'ping');
+  if (pingCh) db.channels.ping = pingCh.id;
+  const rosterCh = findExisting(guild, 'roster');
+  if (rosterCh && !db.messages.tribes?.m) {
+    try {
+      const m = await rosterCh.send(tribesPayload());
+      db.messages.tribes = { c: m.channelId, m: m.id };
+    } catch (e) { console.warn('Could not post roster in tribe-list:', e.message); }
+  }
+  save();
+
   await updateHof(guild).catch((e) => console.warn('HoF update failed:', e.message));
   await cacheInvites(guild);
   let n = 0;
