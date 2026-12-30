@@ -85,6 +85,21 @@ const PING_INTERVAL_MS = 60 * 1000;   // one real @ per minute
 const PING_MAX = 5;                   // stops after this many pings, or as soon as they join a voice channel
 const idleSince = new Map();     // userId -> timestamp they became muted/deafened
 
+// Raid alerts (driven by "destroyed" lines in the tribe logs)
+const RAID = {
+  windowMs: (Number(process.env.RAID_WINDOW_MINUTES) || 5) * 60_000,   // how far back we count
+  alertAt: Number(process.env.RAID_ALERT_COUNT) || 3,                  // this many destroys -> one @everyone warning
+  raidAt: Number(process.env.RAID_COUNT) || 10,                        // this many -> repeating "you're getting raided"
+  repeatMs: 60_000,                                                    // repeat every 1 minute
+  maxRepeats: Number(process.env.RAID_MAX_REPEATS) || 15,              // safety: stop by itself after this many
+  cooldownMs: 10 * 60_000,                                             // quiet period after someone presses Defending
+};
+const DESTROY_RE = /destroyed|demolished|blown up/i;
+const destroyTimes = [];       // timestamps of recent destroy lines
+let warnedAt = 0;
+let raid = null;               // { timer, sent, count, lastMsg, channelId }
+let raidCooldownUntil = 0;
+
 const isCouncil = (member) => member?.roles?.cache?.has(CFG.councilRole);
 const ts = (ms, style = 'f') => `<t:${Math.floor(ms / 1000)}:${style}>`;
 
@@ -114,6 +129,7 @@ const CHANNEL_MATCH = {
   cleanLogs: { names: ['tribe logs clean'] },
   ping:      { names: ['ping'] },
   roster:    { names: ['tribe list'] },
+  raid:      { names: ['raid alerts', 'raid alert', 'raids', 'raid'] },
 };
 
 function findExisting(guild, key) {
@@ -193,6 +209,7 @@ const commands = [
   new SlashCommandBuilder()
     .setName('stop')
     .setDescription('Stop your active reminder'),
+  new SlashCommandBuilder().setName('raidtest').setDescription('Council only: send a test raid alert (press Defending to stop it)'),
   new SlashCommandBuilder().setName('timezone').setDescription('Set a time zone (shown on the tribe roster)')
     .addStringOption((o) => o.setName('zone').setDescription('Time zone').setRequired(true)
       .addChoices(...ZONES.map(([name, value]) => ({ name, value }))))
@@ -212,6 +229,8 @@ const COMMAND_LIST = [
   ['/message title text [everyone] [channel]', '**Council only** – post a styled announcement box'],
   ['/ping user', '**Council only** – @ a member every minute until they join a voice channel (max 5)'],
   ['/stop', 'Stop your active /ping'],
+  ['/raidtest', '**Council only** – send a test raid alert'],
+  ['Raid alerts', `Automatic: ${RAID.alertAt}+ destroyed structures in ${Math.round(RAID.windowMs / 60_000)} min = @everyone warning. ${RAID.raidAt}+ = repeating @everyone every minute until someone presses **Defending**.`],
   ['/track [user]', '**Council only** – who invited a member, and when'],
   ['#rotation buttons', 'Sign up for the Main Tribe or as a Slot Filler (first come, first served)'],
 ];
@@ -345,6 +364,10 @@ async function setupChannels(guild) {
     name: 'tribe-logs-clean', type: ChannelType.GuildText, topic: 'Colour-coded, cleaned-up copy of the raw tribe logs.',
     permissionOverwrites: readOnly(guild),
   });
+  await ensureChannel(guild, 'raid', {
+    name: 'raid-alerts', type: ChannelType.GuildText, topic: 'Raid alerts. Press Defending to stop them.',
+    permissionOverwrites: readOnly(guild),
+  });
   return rotation;
 }
 
@@ -443,13 +466,96 @@ async function tick(guild) {
   save();
 }
 
+// ───────────────────────── Raid alerts ─────────────────────────
+const defendRow = () => new ActionRowBuilder().addComponents(
+  new ButtonBuilder().setCustomId('raid:defend').setLabel('Defending').setEmoji('🛡️').setStyle(ButtonStyle.Success),
+);
+
+function raidEmbed() {
+  const mins = Math.round(RAID.windowMs / 60_000);
+  return new EmbedBuilder().setColor(0xed4245).setTitle('🚨 YOU\'RE GETTING RAIDED!')
+    .setDescription(
+      `**${raid.count}+ structures** were destroyed in the last ${mins} minutes.\n` +
+      'Get in the call and defend!\n\nPress **Defending** to stop these alerts.')
+    .setFooter({ text: `Alert ${raid.sent}/${RAID.maxRepeats} · repeats every minute until someone presses Defending` })
+    .setTimestamp();
+}
+
+async function startRaid(guild, count) {
+  const ch = guild.channels.cache.get(db.channels.raid);
+  if (!ch || raid) return;
+  raid = { timer: null, sent: 0, count, lastMsg: null, channelId: ch.id };
+  const send = async () => {
+    if (!raid) return;
+    if (raid.sent >= RAID.maxRepeats) return endRaid(null);
+    raid.sent++;
+    if (raid.lastMsg) await raid.lastMsg.edit({ components: [] }).catch(() => {});   // only the newest alert keeps the button
+    raid.lastMsg = await ch.send({
+      content: '@everyone',
+      embeds: [raidEmbed()],
+      components: [defendRow()],
+      allowedMentions: { parse: ['everyone'] },
+    }).catch((e) => { console.warn('Raid alert failed:', e.message); return raid?.lastMsg || null; });
+  };
+  await send();
+  if (raid) raid.timer = setInterval(send, RAID.repeatMs);
+}
+
+async function endRaid(user) {
+  if (!raid) return;
+  const { timer, lastMsg, channelId } = raid;
+  clearInterval(timer);
+  raid = null;
+  raidCooldownUntil = Date.now() + RAID.cooldownMs;
+  destroyTimes.length = 0;
+  if (lastMsg) await lastMsg.edit({ components: [] }).catch(() => {});
+  const ch = client.channels.cache.get(channelId);
+  if (ch) {
+    const text = user
+      ? `🛡️ ${user} is defending – raid alerts stopped.`
+      : `⏹️ Raid alerts stopped automatically after ${RAID.maxRepeats} reminders.`;
+    ch.send({ embeds: [new EmbedBuilder().setColor(0x57f287).setDescription(text).setTimestamp()], allowedMentions: { parse: [] } }).catch(() => {});
+  }
+}
+
+function trackDestroy(guild, line) {
+  if (!DESTROY_RE.test(line) || /decay/i.test(line)) return;   // ignore natural decay
+  const now = Date.now();
+  if (now < raidCooldownUntil) return;
+  destroyTimes.push(now);
+  while (destroyTimes.length && now - destroyTimes[0] > RAID.windowMs) destroyTimes.shift();
+  if (raid) return;
+  const count = destroyTimes.length;
+  if (count >= RAID.raidAt) return startRaid(guild, count);
+  if (count >= RAID.alertAt && now - warnedAt > RAID.windowMs) {
+    warnedAt = now;
+    const ch = guild.channels.cache.get(db.channels.raid);
+    if (!ch) return;
+    const embed = new EmbedBuilder().setColor(0xe67e22).setTitle('⚠️ Structures are being destroyed')
+      .setDescription(`${count} structures destroyed in the last ${Math.round(RAID.windowMs / 60_000)} minutes. Keep an eye on the base!`)
+      .setTimestamp();
+    ch.send({ content: '@everyone', embeds: [embed], allowedMentions: { parse: ['everyone'] } }).catch(() => {});
+  }
+}
+
 // ───────────────────────── Tribe log cleaner ─────────────────────────
 const LOG_RULES = [
-  [/killed|was slain|died|starved/i, '💀', 0xed4245],
-  [/destroyed|demolished|blown up/i, '💥', 0xe67e22],
-  [/tamed|claimed|imprinted|hatched/i, '🦖', 0x57f287],
-  [/joined|added|promoted|demoted|left|removed|kicked/i, '👥', 0x3498db],
+  [/killed|was slain|died|starved/i, '💀', 0xed4245, 'KILL'],
+  [/destroyed|demolished|blown up/i, '💥', 0xe67e22, 'DESTROYED'],
+  [/tamed|claimed|imprinted|hatched/i, '🦖', 0x57f287, 'TAME'],
+  [/joined|added|promoted|demoted|left|removed|kicked/i, '👥', 0x3498db, 'TRIBE'],
 ];
+
+// Plain, organised lines (no embed box):  💥 **DESTROYED** · `Day 12, 14:03:22` Your Metal Wall was destroyed!
+function formatLogLines(text) {
+  return text.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+    const [, emoji, , label] = LOG_RULES.find(([re]) => re.test(l)) || [null, '📜', 0, 'LOG'];
+    const m = l.match(/^(Day \d+, \d{1,2}:\d{2}:\d{2})\s*[:\-–]?\s*(.*)$/i);
+    const when = m ? m[1] : null;
+    const body = m ? m[2] : l;
+    return `${emoji} **${label}** · ${when ? `\`${when}\` ` : ''}${body}`;
+  });
+}
 
 client.on(Events.MessageCreate, async (msg) => {
   if (msg.channelId !== CFG.tribeLogsChannel || msg.author.id === client.user.id) return;
@@ -457,11 +563,15 @@ client.on(Events.MessageCreate, async (msg) => {
     .filter(Boolean).join('\n');
   if (!raw.trim()) return;
   const text = raw.replace(/<\/?RichColor[^>]*>/gi, '').replace(/<\/>/g, '').trim();
-  const [, emoji, color] = LOG_RULES.find(([re]) => re.test(text)) || [null, '📜', 0x95a5a6];
+  for (const line of text.split('\n')) trackDestroy(msg.guild, line);
   const out = msg.guild.channels.cache.get(db.channels.cleanLogs);
   if (!out) return;
-  const embed = new EmbedBuilder().setColor(color).setDescription(`${emoji} ${text}`.slice(0, 4000)).setTimestamp(msg.createdAt);
-  out.send({ embeds: [embed] }).catch(() => {});
+  let chunk = '';
+  for (const l of formatLogLines(text)) {
+    if (chunk.length + l.length + 1 > 1900) { out.send({ content: chunk, allowedMentions: { parse: [] } }).catch(() => {}); chunk = ''; }
+    chunk += (chunk ? '\n' : '') + l;
+  }
+  if (chunk) out.send({ content: chunk, allowedMentions: { parse: [] } }).catch(() => {});
 });
 
 // ───────────────────────── Interactions ─────────────────────────
@@ -633,6 +743,14 @@ async function onCommand(i) {
     return i.reply({ content: 'Your reminder has been stopped.', flags: 64 });
   }
 
+  if (i.commandName === 'raidtest') {
+    if (!isCouncil(i.member)) return i.reply({ content: 'Only the Council can use this.', flags: 64 });
+    if (raid) return i.reply({ content: 'A raid alert is already running.', flags: 64 });
+    raidCooldownUntil = 0;
+    await i.reply({ content: '🚨 Sending a test raid alert in the raid-alerts channel.', flags: 64 });
+    return startRaid(i.guild, RAID.raidAt);
+  }
+
   if (i.commandName === 'tribes') {
     await i.reply(tribesPayload());
     const msg = await i.fetchReply();
@@ -676,6 +794,12 @@ async function onButton(i) {
       .setPlaceholder(`Pick up to ${TRIBES[key].slots} members for ${TRIBES[key].label}`).setMinValues(0).setMaxValues(TRIBES[key].slots);
     if (db.tribes[key]?.length) menu.setDefaultUsers(db.tribes[key]);
     return i.reply({ content: `Choose the members for **${TRIBES[key].label}**:`, components: [new ActionRowBuilder().addComponents(menu)], flags: 64 });
+  }
+
+  if (i.customId === 'raid:defend') {
+    if (!raid) return i.reply({ content: 'The raid alert has already stopped.', flags: 64 });
+    await endRaid(i.user);
+    return i.reply({ content: '🛡️ Raid alerts stopped. Good luck!', flags: 64 });
   }
 
   if (i.customId.startsWith('rot:')) {
