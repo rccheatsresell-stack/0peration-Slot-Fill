@@ -20,10 +20,12 @@ const CFG = {
   hofRoleName: process.env.HOF_ROLE_NAME || 'HoF',
   hofWinners: Number(process.env.HOF_WINNERS) || 3,
 };
+// 4-man Mesa. Order here = order on the roster.
 const TRIBES = {
-  main: { label: 'Main Tribe', emoji: '🏰', slots: 6 },
-  fill: { label: 'Slot Fillers', emoji: '🔁', slots: 2 },
-  pvp: { label: 'PVP Players', emoji: '⚔️', slots: 6 },
+  main:    { label: 'Main Tribe', emoji: '🏰', slots: 4 },
+  pvpext:  { label: 'PVP Tribe Ext', emoji: '⚔️', slots: 4 },
+  pvpcity: { label: 'PVP Tribe City', emoji: '🏙️', slots: 4 },
+  fill:    { label: 'Slot Fillers', emoji: '🔁', slots: 2 },
 };
 const REGIONS = ['EU', 'NA'];
 
@@ -166,7 +168,7 @@ const commands = [
   new SlashCommandBuilder().setName('time').setDescription('See when someone joined and how long they have spent in calls')
     .addUserOption((o) => o.setName('user').setDescription('Defaults to you')),
   new SlashCommandBuilder().setName('leaderboard').setDescription('Top 10 members by time spent in calls'),
-  new SlashCommandBuilder().setName('tribes').setDescription('View the Main Tribe (6), Slot Fillers (2), PVP Players and HoF Tickets'),
+  new SlashCommandBuilder().setName('tribes').setDescription('View the Main Tribe, PVP Tribe Ext, PVP Tribe City and Slot Fillers'),
   new SlashCommandBuilder().setName('region').setDescription('Set EU or NA (shown on the tribe roster)')
     .addStringOption((o) => o.setName('region').setDescription('Your region').setRequired(true)
       .addChoices(...REGIONS.map((r) => ({ name: r, value: r }))))
@@ -202,7 +204,7 @@ const commands = [
 const COMMAND_LIST = [
   ['/time [user]', 'When you joined the server and your total time in calls'],
   ['/leaderboard', 'Top 10 members by time spent in calls'],
-  ['/tribes', 'View the Main Tribe (6), Slot Fillers (2), PVP Players and HoF Tickets (Council can edit)'],
+  ['/tribes', 'View the Main Tribe (4), PVP Tribe Ext (4), PVP Tribe City (4) and Slot Fillers (2) (Council can edit)'],
   ['/region EU|NA [user]', 'Set your region. Council can set it for anyone'],
   ['/timezone zone [user]', 'Set your time zone. Council can set it for anyone'],
   ['/explain', 'How voice time works and how to get the HoF role'],
@@ -241,14 +243,6 @@ async function updateHof(guild) {
   }
 }
 
-function hofTicketsField() {
-  const { eligible, dq } = hofStandings();
-  const lines = eligible.slice(0, CFG.hofWinners).map(([id, r], n) => `${['🥇', '🥈', '🥉'][n] || `**${n + 1}.**`} <@${id}> – ${fmtDuration(r.callMs)}`);
-  while (lines.length < CFG.hofWinners) lines.push('`?`');
-  if (dq.length) lines.push(`\n❌ ${dq.length} disqualified for AFK`);
-  return { name: `🎟️ HoF Tickets (top ${CFG.hofWinners})`, value: lines.join('\n'), inline: true };
-}
-
 function explainEmbed() {
   const afkMin = Math.round(CFG.afkMs / 60_000);
   return new EmbedBuilder().setColor(0xf1c40f).setTitle('⏱️ How Voice Time & the HoF Role Work')
@@ -272,7 +266,6 @@ function tribesPayload() {
       `**${i + 1}.** ${ids[i] ? playerLine(ids[i]) : '`?`'}`);
     embed.addFields({ name: `${meta.emoji} ${meta.label} (${ids.length}/${meta.slots})`, value: lines.join('\n'), inline: true });
   }
-  embed.addFields(hofTicketsField());
   const row = new ActionRowBuilder().addComponents(
     ...Object.entries(TRIBES).map(([key, meta]) =>
       new ButtonBuilder().setCustomId(`tribe_edit:${key}`).setLabel(`Edit ${meta.label}`).setStyle(ButtonStyle.Secondary)),
@@ -735,8 +728,9 @@ client.once(Events.ClientReady, async () => {
   // migrate data from the old 6-man / PvP version
   db.tribes = {
     main: (db.tribes.main || []).slice(0, TRIBES.main.slots),
+    pvpext: (db.tribes.pvpext || db.tribes.pvp || []).slice(0, TRIBES.pvpext.slots),
+    pvpcity: (db.tribes.pvpcity || []).slice(0, TRIBES.pvpcity.slots),
     fill: (db.tribes.fill || []).slice(0, TRIBES.fill.slots),
-    pvp: (db.tribes.pvp || []).slice(0, TRIBES.pvp.slots),
   };
   db.queue.forEach((q) => { if (q.type === 'pvp') q.type = 'fill'; });
   save();
